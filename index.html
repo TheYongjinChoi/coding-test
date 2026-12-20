@@ -722,11 +722,25 @@ async function openStream(){
  const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:st.facing},width:{ideal:1920},height:{ideal:1080}}});
  st.stream=s;const v=$('vid');v.srcObject=s;v.classList.toggle('mir',st.facing==='user');await v.play();st.src=v;
 }
+/* 모델 파일 요청(fetch·XHR)을 assets.js에 담긴 데이터로 바로 돌려준다 */
+function mpShim(){
+ const A=self.MP_ASSETS;if(!A||self.__mpShim)return;self.__mpShim=1;const cache={};
+ const bytes=n=>cache[n]||(cache[n]=Uint8Array.from(atob(A[n]),ch=>ch.charCodeAt(0)));
+ const hit=u=>{const n=String(u&&u.url||u).split('/').pop().split('?')[0];return A[n]?n:null};
+ const of=window.fetch.bind(window);window.fetch=(u,o)=>{const n=hit(u);return n?Promise.resolve(new Response(bytes(n).slice().buffer,{status:200})):of(u,o)};
+ const XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;
+ XMLHttpRequest.prototype.open=function(m,u){this.__mp=hit(u);return XO.apply(this,arguments)};
+ XMLHttpRequest.prototype.send=function(){const n=this.__mp;if(!n)return XS.apply(this,arguments);const x=this,buf=bytes(n).slice().buffer;
+  for(const[k,v]of[['status',200],['readyState',4],['response',buf],['responseURL',n],['statusText','OK']])Object.defineProperty(x,k,{value:v,configurable:true});
+  setTimeout(()=>{try{x.onprogress&&x.onprogress({lengthComputable:true,loaded:buf.byteLength,total:buf.byteLength})}catch(e){}x.onreadystatechange&&x.onreadystatechange();x.onload&&x.onload({target:x})},0)};
+}
 /* 인물 인식: 앱에 함께 넣은 MediaPipe Pose(자세 33점 + 사람 영역 마스크). 외부 서버 없이 동작 */
 async function loadPose(){
  if(st.pose||st.pstat==='load')return;st.pstat='load';
  try{
-  if(!window.Pose)await new Promise((ok,no)=>{const sc=document.createElement('script');sc.src='mp/pose.js';sc.onload=ok;sc.onerror=no;document.head.append(sc)});
+  const load=src=>new Promise((ok,no)=>{const sc=document.createElement('script');sc.src=src;sc.onload=ok;sc.onerror=no;document.head.append(sc)});
+  if(!self.MP_ASSETS)await load('mp/assets.js');mpShim();
+  if(!window.Pose)await load('mp/pose.js');
   const p=new Pose({locateFile:f=>'mp/'+f});
   p.setOptions({modelComplexity:0,enableSegmentation:true,smoothLandmarks:true,smoothSegmentation:false,minDetectionConfidence:.5,minTrackingConfidence:.5});
   p.onResults(r=>{st.poseOut=r});
