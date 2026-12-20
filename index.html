@@ -176,8 +176,9 @@ button:focus-visible,label:focus-within,a:focus-visible{outline:2px solid var(--
 </style>
 <section id="lib" class="sheet hide" aria-label="내 레퍼런스 학습">
  <div class="sh-head"><h2>내 레퍼런스 학습</h2><button class="ic" id="lclose" aria-label="닫기"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
- <p>좋아하는 명화나 사진 작품을 추가하면 각 작품에서 시선이 모이는 위치, 크기, 수평선, 대칭을 뽑아 기억해요. 촬영할 때 지금 장면과 가장 닮은 작품을 골라 그 구도의 테두리도 후보로 넣어요. 기본으로는 미술사에서 쓰인 구도 원칙 다섯 가지가 들어 있어요.</p>
- <div class="row"><label class="btn pri">작품 사진 추가<input type="file" accept="image/*" multiple id="lfile" hidden></label><button class="btn sec" id="lclear">모두 지우기</button></div>
+ <p>작품 사진을 넣으면 <b style="color:var(--ink)">구도 학습 모델</b>이 업데이트돼요. 각 작품의 원래 프레이밍이 그 작품을 임의로 잘라낸 프레이밍보다 높게 나오도록 가중치를 다시 맞추고, 지금 장면과 닮은 작품의 구도도 후보로 넣어요. 사진과 학습 결과는 이 기기 안에만 저장돼요.</p>
+ <div id="mstat" style="margin:0 0 14px;padding:12px 14px;border-radius:14px;background:rgba(255,255,255,.08);font-size:15px"></div>
+ <div class="row"><label class="btn pri">작품 사진 추가<input type="file" accept="image/*" multiple id="lfile" hidden></label><button class="btn sec" id="lclear">모두 지우기</button><button class="btn sec" id="mreset">모델 초기화</button></div>
  <div id="lprog"></div>
  <div id="lgrid"></div>
 </section>
@@ -249,7 +250,8 @@ function analyze(d,w,h){
  const lines=houghLines(GX,GY,M,w,h),peaks=findPeaks(S,w,h,m,sd),vp=vanish(lines,w,h);
  // 가장 강한 가로선이 화면을 넓게 가로지르면 그것을 수평선으로
  const hl=lines.filter(l=>l.type==='h'&&Math.abs(l.x2-l.x1)>.55).sort((a,b)=>b.str-a.str)[0];
- if(hl){hz=(hl.y1+hl.y2)/2;tilt=Math.atan2((hl.y2-hl.y1)*h,(hl.x2-hl.x1)*w)*180/Math.PI;if(tilt>90)tilt-=180;if(tilt<-90)tilt+=180}
+ if(hl&&Math.abs(hl.x2-hl.x1)<=.75)hz=(hl.y1+hl.y2)/2;
+ else if(hl){hz=(hl.y1+hl.y2)/2;tilt=Math.atan2((hl.y2-hl.y1)*h,(hl.x2-hl.x1)*w)*180/Math.PI;if(tilt>90)tilt-=180;if(tilt<-90)tilt+=180}
  // 주 피사체 점: 가장 강한 시선 봉우리(덩어리 안에 있을 때), 없으면 무게중심
  const cm=c;if(peaks.length&&peaks[0][0]>=bb[0]-.02&&peaks[0][0]<=bb[2]+.02&&peaks[0][1]>=bb[1]-.02&&peaks[0][1]<=bb[3]+.02)c=[peaks[0][0],peaks[0][1]];
  const subj=Math.max(0,Math.min(1,(.85-Math.max(bb[2]-bb[0],bb[3]-bb[1]))/.5));
@@ -437,7 +439,10 @@ function cropF(F,per,o,tol=.07){
 /* 같은 화면 비율의 테두리 하나를 평가: 작게 자를수록 조금 감점(덜 움직이게) */
 function evalFrame(k,F,per,roll,refs,o,tol){
  let r;if(o.s>=.999&&Math.abs(o.x)<1e-3&&Math.abs(o.y)<1e-3)r=scoreT(k,F,per,roll,refs);else{const[F2,p2]=cropF(F,per,o,tol);if(!F2)return null;r=scoreT(k,F2,p2,roll,refs)}
- return r&&{k,o,score:r.score,eff:r.score-(o.s<.999?8+(1-o.s)*18:0),R:r};
+ if(!r)return null;
+ let sc=r.score;if(MODEL.alpha>0){const Fx=o.s>=.999&&Math.abs(o.x)<1e-3&&Math.abs(o.y)<1e-3?[F,per]:cropF(F,per,o,.5);if(Fx[0]){const L=learnedScore(Fx[0],Fx[1]);r.learned=Math.round(L);sc=Math.round((1-MODEL.alpha)*r.score+MODEL.alpha*L)}}
+ r.rule=r.score;r.score=sc;
+ return{k,o,score:sc,eff:sc-(o.s<.999?8+(1-o.s)*18:0),R:r};
 }
 /* 지금 화면 안에서 이 구도로 가장 좋은 테두리 */
 function bestFrame(k,F,per,roll,refs){
@@ -587,6 +592,59 @@ function guideOut(G,g,prog,roll,now,buzz){
   if(now-G.hcT>=wait){G.hint=h;G.hc=null}}
  return{cur:G.cur,o:g?g.o:null,match:G.match,buzz:!!buzz,prog:G.match?100:prog,hint:G.hint,locked:now-G.lockT<GD.lockMs,g};
 }
+
+/* ===== 구도 학습 모델 =====
+   한 프레이밍의 구도 특징(φ, 34개)에 가중치를 곱한 점수. 작가가 고른 원래 프레이밍이
+   그 그림을 임의로 잘라낸 프레이밍보다 높게 나오도록(쌍 순위) 학습한다. */
+const FNAMES=['주제-삼분점1','주제-삼분점2','주제-삼분점3','주제-삼분점4','주제-황금점1','주제-황금점2','주제-황금점3','주제-황금점4','주제-가운데',
+ '가로선-1/3','가로선-황금','가로선-가운데','가로선-가장자리','세로선-1/3','세로선-황금','세로선-가운데','세로선-가장자리',
+ '소실점-교차점','소실점-가운데','선도선→주제','크기-작음','크기-중간','크기-큼','가장자리에 닿음','좌우대칭','기울기','아래 여백','위 여백','좌우 균형',
+ '눈-위 1/3선','인물 아래 여백','머리 위 여백','시선 방향 공간','인물 잘림'];
+const FN=FNAMES.length;
+function featVec(F,per){
+ const v=new Float32Array(FN),g=(d,s)=>Math.exp(-(d*d)/(2*s*s)),P=per?(per.big?per.eye:per.mid):F.c;
+ const pts=[[1/3,1/3],[2/3,1/3],[1/3,2/3],[2/3,2/3],GE,[1-GE[0],GE[1]],[GE[0],1-GE[1]],[1-GE[0],1-GE[1]],[.5,.5]];
+ pts.forEach((p,i)=>{v[i]=g(Math.hypot(p[0]-P[0],p[1]-P[1]),.07)});
+ const LZ=[[1/3,2/3],[.382,.618],[.5]];let hw=0,vw=0;
+ for(const l of F.lines||[]){const wg=Math.min(1.5,l.len);
+  if(l.type==='h'||l.type==='v'){const z=l.type==='h'?(l.y1+l.y2)/2:(l.x1+l.x2)/2,o=l.type==='h'?9:13;if(z<0||z>1)continue;
+   LZ.forEach((Z,i)=>{v[o+i]=Math.max(v[o+i],wg*Math.max(...Z.map(q=>g(q-z,.035))))});v[o+3]=Math.max(v[o+3],wg*(z<.07||z>.93?1:0))}
+  else{const bx=l.x2-l.x1,by=l.y2-l.y1,dd=Math.abs((P[0]-l.x1)*by-(P[1]-l.y1)*bx)/(Math.hypot(bx,by)||1);v[19]=Math.max(v[19],wg*g(dd,.06))}}
+ if(F.vp){v[17]=Math.max(...pts.slice(0,8).map(p=>g(Math.hypot(p[0]-F.vp[0],p[1]-F.vp[1]),.07)));v[18]=g(Math.hypot(.5-F.vp[0],.5-F.vp[1]),.07)}
+ const a=per?Math.max(0,Math.min(1,per.bb[2])-Math.max(0,per.bb[0]))*Math.max(0,Math.min(1,per.bb[3])-Math.max(0,per.bb[1])):F.area;
+ v[20]=g(Math.log((a+.002)/.02),1);v[21]=g(Math.log((a+.002)/.1),1);v[22]=g(Math.log((a+.002)/.4),1);
+ const bb=F.bb;v[23]=(bb[0]<.02?1:0)+(bb[1]<.02?1:0)+(bb[2]>.98?1:0)+(bb[3]>.98?1:0);
+ v[24]=Math.max(0,(F.sym-.7)/.3);v[25]=F.tilt==null?0:Math.min(1,Math.abs(F.tilt)/8);
+ v[26]=Math.max(0,1-Math.min(1,bb[3]));v[27]=Math.max(0,bb[1]);
+ const pk=F.peaks||[];if(pk.length){let sx=0,sw=0;for(const p of pk){sx+=p[0]*p[2];sw+=p[2]}v[28]=Math.abs(sx/sw-.5)*2}
+ if(per){v[29]=g(per.eye[1]-1/3,.05);v[30]=Math.max(0,1-Math.min(1,per.bb[3]));v[31]=g(per.head[1]-.08,.05);v[32]=per.gaze?(per.gaze>0?1-P[0]:P[0]):.5;v[33]=per.cut?1:0}
+ return v;
+}
+/* 처음 가중치: 지금의 구도 규칙을 옮겨 적은 값(학습 전 기준점) */
+const W_PRIOR=[.6,.6,.6,.6,.7,.7,.7,.7,.3, .8,.6,-.2,-.6, .6,.5,.1,-.4, .5,.4,.4, .1,.3,.1,-.5, .2,-.8,-.4,-.2,.1, .8,-.8,.5,.4,-.8];
+/*PRETRAINED*/const PRETRAINED=null;
+let MODEL={w:W_PRIOR.slice(),mid:1.2,sc:.6,alpha:0,n:0,acc:null,src:'규칙'};
+function learnedScore(F,per){const v=featVec(F,per);let z=0;for(let i=0;i<FN;i++)z+=MODEL.w[i]*v[i];return 100/(1+Math.exp(-(z-MODEL.mid)/MODEL.sc))}
+function rng(seed){let s=seed>>>0||1;return()=>((s=Math.imul(s^s>>>15,2246822507)+0x6d2b79f5>>>0)/4294967296)}
+/* 한 장에서 학습 쌍 만들기: 원래 프레이밍 φ와, 같은 비율로 잘라낸 nNeg개 프레이밍 φ */
+function makePairs(F,per,nNeg,seed){
+ const R=rng(seed||7),pos=featVec(F,per),neg=[];
+ for(let i=0;i<nNeg*3&&neg.length<nNeg;i++){const s=.55+.35*R(),o={x:R()*(1-s),y:R()*(1-s),s};const[F2,p2]=cropF(F,per,o,.5);if(F2)neg.push(featVec(F2,p2))}
+ return{pos:Array.from(pos),neg:neg.map(a=>Array.from(a))};
+}
+/* 쌍 순위 로지스틱 학습. w0(기준점) 쪽으로 당기는 규제 → 데이터가 적어도 엉뚱해지지 않음 */
+function trainModel(items,w0,opt={}){
+ const ep=opt.epochs||60,lr=opt.lr||.05,lam=opt.lam==null?.02:opt.lam,w=w0.slice(),R=rng(opt.seed||11);
+ const P=[];for(const it of items)for(const n of it.neg)P.push(it.pos.map((x,j)=>x-n[j]));
+ if(!P.length)return null;
+ for(let e=0;e<ep;e++){const a=lr/(1+e*.05);
+  for(let t=0;t<P.length;t++){const d=P[(R()*P.length)|0];let z=0;for(let j=0;j<FN;j++)z+=w[j]*d[j];const gq=-1/(1+Math.exp(z));
+   for(let j=0;j<FN;j++)w[j]-=a*(gq*d[j]+lam*(w[j]-w0[j]))}}
+ let zp=0,zn=0,np=0,nn=0;for(const it of items){let z=0;for(let j=0;j<FN;j++)z+=w[j]*it.pos[j];zp+=z;np++;for(const n of it.neg){let y=0;for(let j=0;j<FN;j++)y+=w[j]*n[j];zn+=y;nn++}}
+ zp/=np;zn/=Math.max(1,nn);
+ return{w,mid:(zp+zn)/2,sc:Math.max(.05,(zp-zn)/4)};
+}
+function pairAcc(items,w){let ok=0,n=0;for(const it of items){let z=0;for(let j=0;j<FN;j++)z+=w[j]*it.pos[j];for(const ng of it.neg){let y=0;for(let j=0;j<FN;j++)y+=w[j]*ng[j];ok+=z>y?1:0;n++}}return n?ok/n:null}
 </script>
 
 <script>
@@ -594,7 +652,7 @@ function guideOut(G,g,prog,roll,now,buzz){
 const $=id=>document.getElementById(id);
 const LIVE_URL='https://raw.githack.com/TheYongjinChoi/coding-test/muse-camera/index.html';
 let inFrame=true;try{inFrame=window.top!==window.self}catch(e){}
-const st={mode:null,facing:'environment',stream:null,src:null,pose:null,refs:[],key:'auto',heat:false,devRoll:null,roll:null,F:null,per:null,G:null,goal:null,tgt:null,disp:null,cur:null,score:0,prog:0,hint:null,matched:false,run:false,dirty:false,shot:null,pstat:'',cands:[],sel:0,pv:false,drag:null,saving:false,ln:[],vp:null,auto:true,armed:true,mT:0,lastAuto:-1e9,movAcc:0,shots:[]};
+const st={mode:null,facing:'environment',stream:null,src:null,pose:null,refs:[],key:'auto',heat:false,devRoll:null,roll:null,F:null,per:null,G:null,goal:null,tgt:null,disp:null,cur:null,score:0,prog:0,hint:null,matched:false,run:false,dirty:false,shot:null,pstat:'',cands:[],sel:0,pv:false,drag:null,saving:false,train:[],ln:[],vp:null,auto:true,armed:true,mT:0,lastAuto:-1e9,movAcc:0,shots:[]};
 try{st.refs=JSON.parse(localStorage.getItem('muse.refs.v1')||'[]')}catch(e){st.refs=[]}
 const dlP=(window.claude&&typeof window.claude.use==='function')?Promise.resolve().then(()=>window.claude.use('downloads')).catch(()=>null):Promise.resolve(null);
 const ac=document.createElement('canvas'),ax=ac.getContext('2d',{willReadFrequently:true});
@@ -640,7 +698,7 @@ function setMode(m){
  $('shot').classList.toggle('hide',!cam);$('flip').classList.toggle('hide',!cam);
  $('retake').classList.toggle('hide',cam);$('psave').classList.toggle('hide',cam);
  st.G=mkGuide();st.goal=null;st.tgt=null;st.disp=null;st.cur=null;st.score=0;st.hint=null;st.matched=false;st.per=null;
- st.cands=[];st.sel=0;st.pv=false;st.drag=null;
+ st.cands=[];st.sel=0;st.pv=false;st.drag=null;st.lock=null;st.perLive=null;st.mask=null;
  $('chips').classList.toggle('hide',!cam);$('cands').classList.toggle('hide',cam);$('cands').textContent='';
  $('pvseg').classList.add('hide');$('stage').classList.toggle('ph',!cam);$('psave').disabled=!cam;
  $('autoB').classList.toggle('hide',!cam);$('heat').classList.toggle('hide',cam);$('shots').classList.toggle('hide',!cam||!st.shots.length);st.ln=[];st.vp=null;st.armed=true;st.mT=0;
@@ -664,16 +722,57 @@ async function openStream(){
  const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:st.facing},width:{ideal:1920},height:{ideal:1080}}});
  st.stream=s;const v=$('vid');v.srcObject=s;v.classList.toggle('mir',st.facing==='user');await v.play();st.src=v;
 }
+/* 인물 인식: 앱에 함께 넣은 MediaPipe Pose(자세 33점 + 사람 영역 마스크). 외부 서버 없이 동작 */
 async function loadPose(){
  if(st.pose||st.pstat==='load')return;st.pstat='load';
- const V='0.10.14',base=`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${V}`;
  try{
-  const m=await import(`${base}/vision_bundle.mjs`);
-  const fs=await m.FilesetResolver.forVisionTasks(`${base}/wasm`);
-  const opt=dl=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate:dl},runningMode:'VIDEO',numPoses:2});
-  try{st.pose=await m.PoseLandmarker.createFromOptions(fs,opt('GPU'))}catch(e){st.pose=await m.PoseLandmarker.createFromOptions(fs,opt('CPU'))}
-  st.pstat='on';toast('인물 자세 인식이 켜졌어요');
+  if(!window.Pose)await new Promise((ok,no)=>{const sc=document.createElement('script');sc.src='mp/pose.js';sc.onload=ok;sc.onerror=no;document.head.append(sc)});
+  const p=new Pose({locateFile:f=>'mp/'+f});
+  p.setOptions({modelComplexity:0,enableSegmentation:true,smoothLandmarks:true,smoothSegmentation:false,minDetectionConfidence:.5,minTrackingConfidence:.5});
+  p.onResults(r=>{st.poseOut=r});
+  if(p.initialize)await p.initialize();
+  st.pose=p;st.pstat='on';toast('인물 인식이 켜졌어요 · 사람을 탭하면 그 사람 중심으로 분석해요');
+  if(st.mode==='photo')runPose();
  }catch(e){st.pstat='off'}
+}
+const pc=document.createElement('canvas'),pcx=pc.getContext('2d'),mc=document.createElement('canvas'),mcx=mc.getContext('2d');
+/* 화면에 보이는 영역(또는 고른 사람 주변 R)을 잘라 자세 모델에 넣고, 결과를 화면 좌표로 되돌린다 */
+async function runPose(R0){
+ if(!st.pose||st.poseBusy)return null;const r=region();if(!r)return null;
+ const R=R0||(st.lock&&st.lock.type==='person'&&st.lock.R)||{x:0,y:0,w:1,h:1};
+ const L=st.mode==='photo'?384:256,sw=R.w*SW,sh=R.h*SH,k=L/Math.max(sw,sh);pc.width=Math.max(16,Math.round(sw*k));pc.height=Math.max(16,Math.round(sh*k));
+ const mir=st.mode==='cam'&&st.facing==='user';
+ pcx.setTransform(mir?-1:1,0,0,1,mir?pc.width:0,0);
+ const rx=mir?1-R.x-R.w:R.x;
+ try{pcx.drawImage(st.src,r.sx+rx*r.sw,r.sy+R.y*r.sh,R.w*r.sw,R.h*r.sh,0,0,pc.width,pc.height)}catch(e){return null}
+ st.poseBusy=true;st.poseOut=null;
+ try{await st.pose.send({image:pc})}catch(e){st.poseBusy=false;return null}
+ st.poseBusy=false;const o=st.poseOut;if(!o||!o.poseLandmarks){if(!R0){st.perLive=null;st.mask=null}return null}
+ const per=personFrom(o.poseLandmarks,l=>[R.x+l.x*R.w,R.y+l.y*R.h]);if(!per)return null;
+ if(o.segmentationMask){mc.width=o.segmentationMask.width;mc.height=o.segmentationMask.height;mcx.clearRect(0,0,mc.width,mc.height);mcx.drawImage(o.segmentationMask,0,0);st.mask={R,t:performance.now()};st.maskKey=(st.maskKey||0)+1}
+ per.t=performance.now();st.perLive=per;
+ if(st.lock&&st.lock.type==='person'){const b=per.bb,cx=(b[0]+b[2])/2,cy=(b[1]+b[3])/2,w=Math.min(1,(b[2]-b[0])*1.9+.15),h=Math.min(1,(b[3]-b[1])*1.6+.15);
+  st.lock.R={x:Math.max(0,Math.min(1-w,cx-w/2)),y:Math.max(0,Math.min(1-h,cy-h/2)),w,h}}
+ if(st.mode==='photo'){st.dirty=true;if(!R0){st.cands=[];st.sel=0}}
+ return per;
+}
+/* 탭: 사람이면 그 사람을, 아니면 그 지점을 주인공으로 고정. 다시 탭하면 해제 */
+async function pickAt(x,y){
+ const pl=st.perLive,inP=pl&&x>pl.bb[0]-.04&&x<pl.bb[2]+.04&&y>pl.bb[1]-.04&&y<pl.bb[3]+.04;
+ if(st.lock&&(st.lock.type==='person'?inP:Math.hypot(x-st.lock.p[0],y-st.lock.p[1])<.08)){st.lock=null;toast('주인공 고정을 풀었어요');st.dirty=true;resetGuide();return}
+ if(inP){st.lock={type:'person',R:null};toast('이 인물 중심으로 분석해요',true);st.dirty=true;resetGuide();return}
+ if(st.pose){const w=.7,h=.8,R={x:Math.max(0,Math.min(1-w,x-w/2)),y:Math.max(0,Math.min(1-h,y-h/2)),w,h};
+  toast('인물을 찾는 중…');const per=await runPose(R);
+  if(per&&x>per.bb[0]-.06&&x<per.bb[2]+.06&&y>per.bb[1]-.06&&y<per.bb[3]+.06){st.lock={type:'person',R:null};toast('이 인물 중심으로 분석해요',true);st.dirty=true;resetGuide();return}}
+ st.lock={type:'pt',p:[x,y]};st.perLive=null;st.mask=null;toast('탭한 곳을 주인공으로 분석해요',true);st.dirty=true;resetGuide();
+}
+function resetGuide(){st.G=mkGuide();st.goal=null;if(st.mode==='photo'){st.cands=[];st.sel=0}}
+/* 고정한 지점을 주인공으로: 근처 시선 봉우리에 붙인다 */
+function applyLock(F){
+ if(!st.lock||st.lock.type!=='pt')return F;let p=st.lock.p;
+ const pk=(F.peaks||[]).find(q=>Math.hypot(q[0]-p[0],q[1]-p[1])<.1);if(pk)p=[pk[0],pk[1]];
+ if(st.mode==='cam')st.lock.p=[st.lock.p[0]+(p[0]-st.lock.p[0])*.3,st.lock.p[1]+(p[1]-st.lock.p[1])*.3];
+ return Object.assign({},F,{c:p,bb:[p[0]-.06,p[1]-.06,p[0]+.06,p[1]+.06],area:Math.max(.02,Math.min(.2,F.area)),subj:1});
 }
 async function openPhoto(f){
  if(!f)return;
@@ -681,7 +780,7 @@ async function openPhoto(f){
  const img=$('pimg');if(img.dataset.url)URL.revokeObjectURL(img.dataset.url);
  const url=URL.createObjectURL(f);img.dataset.url=url;img.src=url;
  try{await img.decode()}catch(e){toast('사진을 열 수 없어요');return}
- st.src=img;setMode('photo');
+ st.src=img;st.lock=null;st.perLive=null;st.mask=null;setMode('photo');if(st.pose)setTimeout(()=>runPose(),60);else loadPose();
 }
 
 /* 매 단계: 분석 → 구도별 최고 테두리 → 흔들림 방지 → 맞춤 판정 */
@@ -694,14 +793,12 @@ function step(){
  const mir=!photo&&st.facing==='user';
  ax.setTransform(mir?-1:1,0,0,1,mir?aw:0,0);
  try{ax.drawImage(st.src,r.sx,r.sy,r.sw,r.sh,0,0,aw,ah)}catch(e){return}
- const F=analyze(ax.getImageData(0,0,aw,ah).data,aw,ah);st.F=F;
+ let F=analyze(ax.getImageData(0,0,aw,ah).data,aw,ah);st.F=F;
  let per=null;
- if(st.pose&&!photo&&st.src.readyState>=2){
-  try{const out=st.pose.detectForVideo(st.src,performance.now());let ba=0;
-   for(const lm of out.landmarks||[]){const p=personFrom(lm,l=>{const x=(l.x*r.vw-r.sx)/r.sw,y=(l.y*r.vh-r.sy)/r.sh;return[mir?1-x:x,y]});
-    if(p){const a=(p.bb[2]-p.bb[0])*(p.bb[3]-p.bb[1]);if(a>ba){ba=a;per=p}}}}catch(e){}
- }
-  st.per=per;trackFeat(F,photo);
+ if(st.pose&&!photo&&st.src.readyState>=2&&!st.poseBusy&&(st.n=(st.n||0)+1)%2===0)runPose();
+ if(st.perLive&&(photo||performance.now()-st.perLive.t<700))per=st.perLive;
+ if(st.lock&&st.lock.type==='pt')per=null;
+  st.per=per;trackFeat(F,photo);st.F=F=applyLock(F);
  const roll=st.devRoll!=null?st.devRoll:F.tilt;
  st.roll=roll==null?null:(st.roll==null||photo?roll:st.roll*.6+roll*.4);
  if(photo){st.roll=F.tilt;photoCands(F);return}
@@ -721,7 +818,7 @@ function ui(){
  const o=c.o;
  $('sc').textContent=c.cut?'–':sc;const arc=$('arc');arc.style.strokeDashoffset=144.5*(1-sc/100);arc.style.stroke=st.matched||(photo&&o.s>=.999&&sc>=75)?'#3ddc97':sc>=75?'#ff5a36':'#fff';
  $('tname').textContent=photo?(st.cands.length>1?`추천 ${st.sel+1} · `:'')+NAME(c.k):(st.key==='auto'?'베스트 · ':'')+NAME(c.k);
- $('tfrom').textContent=(c.k==='ref'?c.R.t.f:TPL[c.k].f)+(st.pstat==='on'?' · 인물 인식':'');
+ $('tfrom').textContent=(c.k==='ref'?c.R.t.f:TPL[c.k].f)+(MODEL.alpha>0?' · 학습 모델':'')+(st.lock?(st.lock.type==='person'?' · 인물 고정':' · 주인공 고정'):st.per?' · 인물 중심':st.pstat==='on'?' · 인물 인식':'');
  let h1,h2='';
  const tilt=st.roll!=null&&Math.abs(st.roll)>2.5?`수평이 ${Math.abs(st.roll).toFixed(1)}° 기울었어요 — 폰을 ${st.roll>0?'시계':'반시계'} 방향으로 살짝`:'';
  if(photo){
@@ -751,7 +848,7 @@ $('chips').addEventListener('click',e=>{const b=e.target.closest('.chip');if(!b)
 /* 사진 모드: 구도별 최고 테두리 중 서로 다른 상위 3개를 한 번에 계산해 두고 고르기만 한다 */
 function photoCands(F){
  const prev=st.cands[st.sel]&&st.cands[st.sel].k,keys=KEYS.concat(st.refs.length?['ref']:[]),all=[];
- for(const k of keys){const b=bestFrame(k,F,null,st.roll,st.refs);if(b)all.push(b)}
+ for(const k of keys){const b=bestFrame(k,F,st.per,st.roll,st.refs);if(b)all.push(b)}
  all.sort((a,b)=>b.eff-a.eff);
  const same=(a,b)=>Math.abs(a.x-b.x)<.03&&Math.abs(a.y-b.y)<.03&&Math.abs(a.s-b.s)<.03,out=[];
  for(const b of all){if(out.some(c=>same(c.o0,b.o)))continue;
@@ -786,7 +883,7 @@ function nudge(o){
  if(Math.abs(o.x-c.o0.x)<.02&&Math.abs(o.y-c.o0.y)<.02){o.x=c.o0.x;o.y=c.o0.y}
  c.o=o;c.adj=o.x!==c.o0.x||o.y!==c.o0.y;
  if(!c.adj){c.score=c.score0;c.R=c.R0;c.cut=false}
- else{const r=st.F&&(evalFrame(c.k,st.F,null,st.roll,st.refs,o)||looseEval(c.k,st.F,o));if(r){c.score=r.score;c.R=r.R;c.cut=false}else c.cut=true}
+ else{const r=st.F&&(evalFrame(c.k,st.F,st.per,st.roll,st.refs,o)||looseEval(c.k,st.F,o));if(r){c.score=r.score;c.R=r.R;c.cut=false}else c.cut=true}
  applyCand();
 }
 /* 손으로 옮긴 테두리는 엔진의 엄격한 잘림 검사(cropF) 대신 시선 중심이 테두리 안에 있는지만 본다 */
@@ -799,7 +896,8 @@ function looseEval(k,F,o){
 }
 {
  const sg=$('stage'),cl=(v,a,b)=>Math.max(a,Math.min(b,v));
- sg.addEventListener('pointerdown',e=>{if(st.mode!=='photo'||!st.cur||st.drag)return;
+ sg.addEventListener('pointerdown',e=>{if(st.mode==='cam'){const bb=sg.getBoundingClientRect();pickAt((e.clientX-bb.left)/bb.width,(e.clientY-bb.top)/bb.height);return}
+  if(st.mode!=='photo'||!st.cur||st.drag)return;
   e.preventDefault();st.drag={id:e.pointerId,x0:e.clientX,y0:e.clientY,o:{...st.cur.o},moved:false};try{sg.setPointerCapture(e.pointerId)}catch(_){}});
  sg.addEventListener('pointermove',e=>{const d=st.drag;if(!d||d.id!==e.pointerId)return;
   const dx=e.clientX-d.x0,dy=e.clientY-d.y0;if(!d.moved&&Math.hypot(dx,dy)<8)return;
@@ -808,7 +906,7 @@ function looseEval(k,F,o){
  const end=e=>{const d=st.drag;if(!d||d.id!==e.pointerId)return;st.drag=null;
   if(e.type==='pointercancel')return;
   if(d.moved)renderCands();
-  else if(Math.hypot(e.clientX-d.x0,e.clientY-d.y0)<8&&st.cur&&st.cur.o.s<.999)setPv(!st.pv)};
+  else if(Math.hypot(e.clientX-d.x0,e.clientY-d.y0)<8){if(st.pv)setPv(false);else{const bb=sg.getBoundingClientRect();pickAt((e.clientX-bb.left)/bb.width,(e.clientY-bb.top)/bb.height)}}};
  sg.addEventListener('pointerup',end);sg.addEventListener('pointercancel',end);
 }
 const pvC=document.createElement('canvas');let pvKey='';
@@ -883,6 +981,23 @@ function drawFeat(d,k,P,L){
   ox.save();ox.translate(x,y);ox.rotate(Math.PI/4);ox.fillStyle=i?'rgba(255,255,255,.85)':col;ox.strokeStyle='#fff';ox.lineWidth=2;ox.fillRect(-r/1.4,-r/1.4,r*1.42,r*1.42);ox.strokeRect(-r/1.4,-r/1.4,r*1.42,r*1.42);ox.restore();
   if(i===0)pill(x+12,y-10,'포인트'+(pe&&pe.ok?' ✓':''),col,i===0&&pe&&pe.ok?'#111':'#fff')});
 }
+/* 사람 윤곽(마스크 테두리)과 사람 테두리 상자 */
+const oc=document.createElement('canvas'),ocx=oc.getContext('2d'),oc2=document.createElement('canvas'),oc2x=oc2.getContext('2d');let ocKey='';
+function drawPerson(){
+ const m=st.mask,pl=st.per||null;if(st.lock&&st.lock.type==='pt'){const p=st.lock.p,x=p[0]*SW,y=p[1]*SH;ox.save();ox.strokeStyle='#fff';ox.lineWidth=2.5;ox.setLineDash([5,4]);ox.beginPath();ox.arc(x,y,24,0,7);ox.stroke();ox.restore();pill(x+26,y-10,'주인공 고정','#fff','#111');return}
+ if(m&&pl&&(st.mode==='photo'||performance.now()-m.t<900)){
+  const W=Math.round(SW*DPR),H=Math.round(SH*DPR),key=[st.maskKey,W,H].join();
+  if(key!==ocKey){ocKey=key;oc.width=W;oc.height=H;oc2.width=W;oc2.height=H;const R=m.R;
+   ocx.clearRect(0,0,W,H);ocx.globalCompositeOperation='source-over';ocx.drawImage(mc,R.x*W,R.y*H,R.w*W,R.h*H);ocx.globalCompositeOperation='source-in';ocx.fillStyle='#fff';ocx.fillRect(0,0,W,H);
+   oc2x.clearRect(0,0,W,H);oc2x.globalCompositeOperation='source-over';const t=Math.max(2,Math.round(2.5*DPR));
+   for(const[dx,dy]of[[t,0],[-t,0],[0,t],[0,-t],[t,t],[-t,-t],[t,-t],[-t,t]])oc2x.drawImage(oc,dx,dy);
+   oc2x.globalCompositeOperation='destination-out';oc2x.drawImage(oc,0,0);oc2x.globalCompositeOperation='source-in';oc2x.fillStyle=st.lock?'#3ddc97':'#7fe3ff';oc2x.fillRect(0,0,W,H);oc2x.globalCompositeOperation='source-over'}
+  ox.save();ox.setTransform(1,0,0,1,0,0);ox.globalAlpha=.12;ox.drawImage(oc,0,0);ox.globalAlpha=1;ox.drawImage(oc2,0,0);ox.restore();
+ }
+ if(pl){const b=pl.bb,x0=Math.max(0,b[0])*SW,y0=Math.max(0,b[1])*SH,x1=Math.min(1,b[2])*SW,y1=Math.min(1,b[3])*SH,col=st.lock?'#3ddc97':'#7fe3ff';
+  ox.save();ox.strokeStyle=col;ox.lineWidth=2;ox.setLineDash([7,5]);rr(x0,y0,x1-x0,y1-y0,10);ox.stroke();ox.restore();
+  pill(x0,y0-24,st.lock?'인물 고정 ✓':'인물 · 탭해서 고정',col,'#111')}
+}
 /* 자동 셔터: 맞춘 상태로 0.6초 머물고 폰이 멈춰 있으면 찰칵. 장면이 바뀌거나 맞춤이 풀려야 다음 장 */
 function autoCheck(g,now){
  if(!st.auto||st.mode!=='cam')return;const m=st.G&&st.G.mot,mv=m&&m.ok?Math.abs(m.x)+Math.abs(m.y)+Math.abs(m.z-1):0;
@@ -920,7 +1035,7 @@ function draw(){
   SPI.pts.forEach((p,i)=>{const q=P(mx?1-p[0]:p[0],my?1-p[1]:p[1]);i?ox.lineTo(q[0],q[1]):ox.moveTo(q[0],q[1])});ox.stroke()}
  if(k==='space'){const q=P(1-T[0],1-T[1]);ox.fillStyle='rgba(255,255,255,.25)';ox.font=`800 ${Math.round(Math.min(W,H)*.12)}px Pretendard,sans-serif`;ox.textAlign='center';ox.textBaseline='middle';ox.fillText('여백',q[0],q[1])}
  if(k==='ref'&&c.R.t.ref&&c.R.t.ref.hy!=null){ox.setLineDash([3,7]);ox.strokeStyle='rgba(255,255,255,.8)';L(0,c.R.t.ref.hy,1,c.R.t.ref.hy);ox.setLineDash([])}
- drawFeat(d,k,P,L);
+ drawPerson();drawFeat(d,k,P,L);
  // 진행 신호: 가까워질수록 주황→노랑, 선이 굵어지고, 맞으면 초록
  const p=live?st.prog/100:0,col=ok?'#3ddc97':live?`rgb(255,${Math.round(90+104*p)},${Math.round(54+7*p)})`:'#ff5a36',pulse=ok?2*Math.sin(now/140):0;
  if(ok){ox.shadowColor=col;ox.shadowBlur=18}
@@ -1009,13 +1124,35 @@ async function addRefs(files){
    const iw=im.naturalWidth,ih=im.naturalHeight,s=128/Math.max(iw,ih),w=Math.max(16,Math.round(iw*s)),h=Math.max(16,Math.round(ih*s));
    const c=document.createElement('canvas');c.width=w;c.height=h;const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(im,0,0,w,h);
    const F=analyze(x.getImageData(0,0,w,h).data,w,h);
+   const pr=makePairs(F,null,16,(Date.now()+i)%100000),q=a=>a.map(v=>Math.round(v*1000)/1000);st.train.push({pos:q(pr.pos),neg:pr.neg.map(q)});
    const t=document.createElement('canvas'),ts=220/Math.max(iw,ih);t.width=Math.round(iw*ts);t.height=Math.round(ih*ts);t.getContext('2d').drawImage(im,0,0,t.width,t.height);
    const r3=v=>Math.round(v*1000)/1000;
    st.refs.push({id:Date.now()+'-'+i,name:f.name.replace(/\.[^.]+$/,'').slice(0,40),c:F.c.map(r3),area:r3(F.area),sym:r3(F.sym),hy:F.hy==null?null:r3(F.hy),el:r3(F.el),ar:r3(w/h),thumb:t.toDataURL('image/jpeg',.7)});
    URL.revokeObjectURL(url);ok++}catch(e){}
  }
  if(st.refs.length>80)st.refs=st.refs.slice(-80);
- saveRefs();renderLib();chips();st.dirty=true;$('lprog').textContent=`${ok}장 학습 완료 · 모두 ${st.refs.length}장`;
+ saveRefs();$('lprog').textContent=`${ok}장 분석 완료 · 모델 학습 중…`;await new Promise(r=>setTimeout(r,30));retrain();
+ renderLib();chips();st.dirty=true;$('lprog').textContent=`${ok}장 학습 완료 · 모두 ${st.refs.length}장`;
+}
+/* 모델: 기본 가중치(공개 작품으로 미리 학습한 값, 없으면 규칙) → 내 작품 쌍으로 다시 학습 */
+function baseModel(){return typeof PRETRAINED!=='undefined'&&PRETRAINED?{w:PRETRAINED.w.slice(),mid:PRETRAINED.mid,sc:PRETRAINED.sc,alpha:.45,n:PRETRAINED.n,acc:PRETRAINED.acc,src:'공개 작품 '+PRETRAINED.n+'점'}:{w:W_PRIOR.slice(),mid:1.2,sc:.6,alpha:0,n:0,acc:null,src:'규칙'}}
+function loadModel(){Object.assign(MODEL,baseModel());try{st.train=JSON.parse(localStorage.getItem('muse.train.v1')||'[]')}catch(e){st.train=[]}
+ try{const m=JSON.parse(localStorage.getItem('muse.model.v1')||'null');if(m&&m.w&&m.w.length===FN)Object.assign(MODEL,m)}catch(e){}}
+function retrain(){
+ const b=baseModel();if(!st.train.length){Object.assign(MODEL,b);try{localStorage.removeItem('muse.model.v1')}catch(e){}return}
+ const items=st.train.slice(-300),m=trainModel(items,b.w,{epochs:Math.max(15,Math.min(60,Math.round(1500/items.length))),lam:.03});if(!m)return;
+ let acc=null;if(items.length>=10){let ok=0,n=0;for(let k=0;k<5;k++){const tr=items.filter((_,i)=>i%5!==k),te=items.filter((_,i)=>i%5===k);const mm=trainModel(tr,b.w,{epochs:20,lam:.03});if(mm){ok+=pairAcc(te,mm.w)*te.length;n+=te.length}}acc=n?ok/n:null}
+ Object.assign(MODEL,m,{alpha:Math.min(.65,(b.alpha||.25)+.01*items.length),n:b.n+items.length,acc,src:b.n?`공개 작품 ${b.n}점 + 내 작품 ${items.length}점`:`내 작품 ${items.length}점`});
+ try{localStorage.setItem('muse.train.v1',JSON.stringify(items));localStorage.setItem('muse.model.v1',JSON.stringify({w:MODEL.w,mid:MODEL.mid,sc:MODEL.sc,alpha:MODEL.alpha,n:MODEL.n,acc:MODEL.acc,src:MODEL.src}))}catch(e){toast('저장 공간이 부족해 학습 결과는 이번에만 쓰여요')}
+ renderModel();
+}
+function renderModel(){
+ const e=$('mstat');if(!e)return;e.textContent='';
+ const h=document.createElement('div');h.style.fontWeight='800';h.textContent=`구도 학습 모델 · ${MODEL.src}`;e.append(h);
+ const d=document.createElement('div');d.style.color='var(--dim)';
+ d.textContent=MODEL.alpha>0?`점수에 ${Math.round(MODEL.alpha*100)}% 반영 · `+(MODEL.acc!=null?`처음 보는 작품에서 원본 구도를 잘린 구도보다 높게 맞힌 비율 ${Math.round(MODEL.acc*100)}%`:'작품이 10점 이상이면 정확도를 따로 검증해 보여드려요'):'아직 학습 전이에요. 작품 사진을 넣으면 학습을 시작해요.';e.append(d);
+ if(MODEL.alpha>0){const w=FNAMES.map((n,i)=>[n,MODEL.w[i]]).sort((a,b)=>b[1]-a[1]),t=document.createElement('div');t.style.marginTop='6px';t.style.fontSize='14px';
+  t.textContent='중요하게 배운 것: '+w.slice(0,4).map(x=>x[0]).join(' · ')+'  /  피하는 것: '+w.slice(-3).map(x=>x[0]).join(' · ');e.append(t)}
 }
 
 const pick=e=>{openPhoto(e.target.files[0]);e.target.value=''};
@@ -1027,10 +1164,12 @@ $('autoB').onclick=()=>{st.auto=!st.auto;$('autoB').setAttribute('aria-pressed',
 $('flip').onclick=async()=>{st.facing=st.facing==='user'?'environment':'user';try{await openStream();st.G=mkGuide();st.goal=null;st.disp=null}catch(e){toast('카메라를 바꿀 수 없어요')}};
 $('shot').onclick=capture;
 $('psave').onclick=savePhoto;
-$('libb').onclick=()=>{st.run=false;renderLib();$('lib').classList.remove('hide')};
+$('libb').onclick=()=>{st.run=false;renderLib();renderModel();$('lib').classList.remove('hide')};
 $('lclose').onclick=()=>{$('lib').classList.add('hide');st.run=!!st.mode;st.dirty=true};
 $('lfile').onchange=e=>{addRefs(e.target.files);e.target.value=''};
 $('lclear').onclick=()=>{st.refs=[];saveRefs();renderLib();chips();st.dirty=true};
+$('mreset').onclick=()=>{st.train=[];retrain();renderModel();st.dirty=true;toast('모델을 처음 상태로 되돌렸어요')};
+loadModel();
 $('rclose').onclick=()=>{$('res').classList.add('hide');st.run=true};
 $('rcrop').onclick=()=>saveCanvas(cropC(st.shot.c,st.shot.o));
 $('rorig').onclick=()=>saveCanvas(st.shot.c);
